@@ -7,7 +7,8 @@
 from storage.json_storage import JSONStorage
 from services import (
     LocationService, UmbrellaService, UserService,
-    RentalService, DepositService, DamageService, StatisticsService
+    RentalService, DepositService, DamageService, StatisticsService,
+    OverdueService
 )
 
 
@@ -18,12 +19,29 @@ def init_test_data():
     # 初始化存储
     storage = JSONStorage()
     
-    # 初始化服务
+    # 初始化服务（注意顺序，逾期服务依赖其他服务）
     location_service = LocationService(storage)
     umbrella_service = UmbrellaService(storage)
     user_service = UserService(storage)
-    rental_service = RentalService(storage, user_service, umbrella_service, location_service)
     deposit_service = DepositService(storage, user_service)
+    
+    # 初始化逾期服务
+    overdue_service = OverdueService(
+        storage,
+        None,  # 先设为None，稍后设置
+        user_service,
+        umbrella_service,
+        deposit_service
+    )
+    
+    # 初始化借用服务（传入逾期服务）
+    rental_service = RentalService(
+        storage, user_service, umbrella_service, location_service, overdue_service
+    )
+    
+    # 更新逾期服务的rental_service引用
+    overdue_service.rental_service = rental_service
+    
     damage_service = DamageService(storage, umbrella_service, user_service, deposit_service)
     statistics_service = StatisticsService(
         storage, rental_service, umbrella_service, user_service,

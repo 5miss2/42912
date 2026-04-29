@@ -37,6 +37,7 @@ class JSONStorage:
             'rentals': self.data_dir / 'rentals.json',
             'damage_reports': self.data_dir / 'damage_reports.json',
             'deposit_transactions': self.data_dir / 'deposit_transactions.json',
+            'overdue_records': self.data_dir / 'overdue_records.json',
             'settings': self.data_dir / 'settings.json'
         }
         
