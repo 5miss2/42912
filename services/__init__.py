@@ -10,8 +10,10 @@ from services.statistics_service import StatisticsService
 from services.location_service import LocationService
 from services.umbrella_service import UmbrellaService
 from services.user_service import UserService
+from services.overdue_service import OverdueService
 
 __all__ = [
     'RentalService', 'DepositService', 'DamageService',
-    'StatisticsService', 'LocationService', 'UmbrellaService', 'UserService'
+    'StatisticsService', 'LocationService', 'UmbrellaService', 'UserService',
+    'OverdueService'
 ]

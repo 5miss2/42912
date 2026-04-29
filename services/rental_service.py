@@ -16,7 +16,7 @@ class RentalService:
     """借用管理服务类"""
     
     def __init__(self, storage: JSONStorage, user_service, 
-                 umbrella_service, location_service):
+                 umbrella_service, location_service, overdue_service=None):
         """
         初始化借用服务
         
@@ -25,11 +25,14 @@ class RentalService:
             user_service: 用户服务实例
             umbrella_service: 雨伞服务实例
             location_service: 点位服务实例
+            overdue_service: 逾期服务实例（可选）
         """
         self.storage = storage
         self.user_service = user_service
         self.umbrella_service = umbrella_service
         self.location_service = location_service
+        self.overdue_service = overdue_service
+        
         self._rentals: Dict[str, Rental] = {}
         self._load_rentals()
     
@@ -60,7 +63,6 @@ class RentalService:
         Returns:
             创建的借用记录对象
         """
-        # 1. 验证用户
         user = self.user_service.get_user(user_id)
         if not user:
             raise ValueError("用户不存在")
@@ -74,7 +76,6 @@ class RentalService:
                 raise ValueError("押金不足（需至少99元），请先缴纳押金")
             raise ValueError("用户无法借用")
         
-        # 2. 验证雨伞
         umbrella = self.umbrella_service.get_umbrella_by_code(umbrella_code)
         if not umbrella:
             raise ValueError("雨伞编码无效，请确认后重试")
@@ -90,7 +91,6 @@ class RentalService:
                 raise ValueError("雨伞已退役，无法借用")
             raise ValueError("雨伞当前不可用")
         
-        # 3. 验证点位
         location = self.location_service.get_location(location_id)
         if not location:
             raise ValueError("点位不存在")
@@ -98,26 +98,19 @@ class RentalService:
         if not location.is_active:
             raise ValueError("点位已停用")
         
-        # 4. 检查雨伞是否在该点位
         if umbrella.current_location_id != location_id:
             raise ValueError("雨伞不在该点位")
         
-        # 5. 创建借用记录
         rental = Rental(user_id, umbrella.id, location_id)
         self._rentals[rental.id] = rental
         
-        # 6. 更新雨伞状态
         self.umbrella_service.set_umbrella_status(umbrella.id, UmbrellaStatus.RENTED)
-        # 从点位移除雨伞
         self.location_service.remove_umbrella_from_location(location_id, umbrella.id)
-        # 清除雨伞的点位信息
         self.umbrella_service.update_umbrella(umbrella.id, current_location_id=None)
         
-        # 7. 更新用户状态
         self.user_service.update_user(user_id, current_rental_id=rental.id)
         self.user_service.record_rental(user_id)
         
-        # 8. 保存数据
         self._save_rentals()
         
         return rental
@@ -133,7 +126,6 @@ class RentalService:
         Returns:
             更新后的借用记录对象
         """
-        # 1. 验证借用记录
         rental = self._rentals.get(rental_id)
         if not rental:
             raise ValueError("借用记录不存在")
@@ -141,7 +133,6 @@ class RentalService:
         if rental.status != RentalStatus.ACTIVE:
             raise ValueError("该借用记录已完成或已取消")
         
-        # 2. 验证点位
         location = self.location_service.get_location(location_id)
         if not location:
             raise ValueError("归还点位不存在")
@@ -149,50 +140,48 @@ class RentalService:
         if not location.is_active:
             raise ValueError("归还点位已停用")
         
-        # 检查点位是否有空位
         if location.get_empty_slots() <= 0:
             raise ValueError("归还点位已满，请选择其他点位")
         
-        # 3. 更新借用记录
+        # 归还雨伞
         rental.return_umbrella(location_id)
         
-        # 4. 计算费用
-        rental_fee, overdue_fee, total_fee = rental.calculate_fees()
+        # 使用逾期服务计算精确费用
+        if self.overdue_service:
+            rental.calculate_and_set_fees(self.overdue_service)
+        else:
+            rental.calculate_and_set_fees()
         
-        # 5. 更新雨伞状态
+        # 更新雨伞状态
         umbrella = self.umbrella_service.get_umbrella(rental.umbrella_id)
         if umbrella:
             self.umbrella_service.set_umbrella_status(umbrella.id, UmbrellaStatus.AVAILABLE)
-            # 记录雨伞借用信息
             if rental.rental_duration:
                 self.umbrella_service.record_rental(umbrella.id, rental.rental_duration)
-            # 将雨伞添加到归还点位
             self.location_service.add_umbrella_to_location(location_id, umbrella.id)
-            # 更新雨伞的点位信息
             self.umbrella_service.update_umbrella(umbrella.id, current_location_id=location_id)
         
-        # 6. 处理逾期
-        if rental.status == RentalStatus.OVERDUE:
-            user = self.user_service.get_user(rental.user_id)
-            if user:
-                self.user_service.record_overdue(user.id)
+        # 处理逾期记录
+        if self.overdue_service and rental.is_overdue():
+            self.overdue_service.resolve_overdue(rental.id, 'returned')
         
-        # 7. 扣除费用（如果有费用）
-        if total_fee > 0:
+        # 处理费用支付
+        if rental.total_fee > 0:
             user = self.user_service.get_user(rental.user_id)
             if user:
-                # 检查余额和押金是否足够
                 total_available = user.balance + user.deposit
-                if total_available >= total_fee:
-                    self.user_service.deduct_balance(user.id, total_fee)
+                if total_available >= rental.total_fee:
+                    self.user_service.deduct_balance(user.id, rental.total_fee)
+                    rental.mark_as_paid()
+                elif rental.overdue_fee > 0 and user.deposit >= rental.overdue_fee:
+                    self.user_service.deduct_balance(user.id, rental.overdue_fee)
                     rental.mark_as_paid()
         
-        # 8. 清除用户的当前借用记录
+        # 清除用户的当前借用记录
         user = self.user_service.get_user(rental.user_id)
         if user and user.current_rental_id == rental_id:
             self.user_service.update_user(rental.user_id, current_rental_id=None)
         
-        # 9. 保存数据
         self._save_rentals()
         
         return rental
@@ -312,7 +301,6 @@ class RentalService:
             self._save_rentals()
             return True
         
-        # 从用户账户扣除费用
         user = self.user_service.get_user(rental.user_id)
         if not user:
             return False
@@ -342,6 +330,8 @@ class RentalService:
         if not rental:
             raise ValueError("借用记录不存在")
         
+        if self.overdue_service:
+            return rental.calculate_fees(self.overdue_service)
         return rental.calculate_fees()
     
     def get_rentals_by_date_range(self, start_date: str, end_date: str) -> List[Rental]:
@@ -362,3 +352,22 @@ class RentalService:
             rental for rental in self._rentals.values()
             if start_dt <= datetime.fromisoformat(rental.borrow_time) <= end_dt
         ]
+    
+    def process_overdue(self):
+        """
+        处理逾期（委托给逾期服务）
+        
+        Returns:
+            处理结果统计字典
+        """
+        if self.overdue_service:
+            return self.overdue_service.process_overdue_rentals()
+        return {
+            'total_checked': 0,
+            'new_overdue': 0,
+            'updated_overdue': 0,
+            'auto_deducted': 0,
+            'reminders_sent': 0,
+            'users_suspended': 0,
+            'users_blacklisted': 0
+        }

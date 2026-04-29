@@ -11,7 +11,7 @@ from typing import Optional
 from storage.json_storage import JSONStorage
 from services import (
     RentalService, DepositService, DamageService, StatisticsService,
-    LocationService, UmbrellaService, UserService
+    LocationService, UmbrellaService, UserService, OverdueService
 )
 from models.damage_report import DamageSeverity
 
@@ -24,17 +24,33 @@ class CLI:
         # 初始化存储
         self.storage = JSONStorage()
         
-        # 初始化服务
+        # 初始化服务（注意顺序，逾期服务依赖其他服务）
         self.location_service = LocationService(self.storage)
         self.umbrella_service = UmbrellaService(self.storage)
         self.user_service = UserService(self.storage)
+        self.deposit_service = DepositService(self.storage, self.user_service)
+        
+        # 初始化逾期服务
+        self.overdue_service = OverdueService(
+            self.storage,
+            None,  # 先设为None，稍后设置
+            self.user_service,
+            self.umbrella_service,
+            self.deposit_service
+        )
+        
+        # 初始化借用服务（传入逾期服务）
         self.rental_service = RentalService(
             self.storage, 
             self.user_service, 
             self.umbrella_service, 
-            self.location_service
+            self.location_service,
+            self.overdue_service
         )
-        self.deposit_service = DepositService(self.storage, self.user_service)
+        
+        # 更新逾期服务的rental_service引用
+        self.overdue_service.rental_service = self.rental_service
+        
         self.damage_service = DamageService(
             self.storage, 
             self.umbrella_service, 
@@ -160,6 +176,7 @@ class CLI:
                 "雨伞管理",
                 "用户管理",
                 "报损处理",
+                "逾期管理",
                 "统计报表",
                 "退出登录"
             ]
@@ -203,8 +220,10 @@ class CLI:
             elif choice == 9:
                 self._damage_management()
             elif choice == 10:
-                self._statistics_reports()
+                self._overdue_management()
             elif choice == 11:
+                self._statistics_reports()
+            elif choice == 12:
                 self._logout()
         else:
             if choice == 1:
@@ -1816,5 +1835,146 @@ class CLI:
         
         except Exception as e:
             print(f"导出失败: {e}")
+        
+        self.pause()
+    
+    def _overdue_management(self):
+        """逾期管理"""
+        while True:
+            self.clear_screen()
+            self.print_header("逾期管理")
+            
+            options = [
+                "查看逾期记录",
+                "查看逾期统计",
+                "执行逾期处理",
+                "查看逾期配置"
+            ]
+            self.print_menu(options)
+            
+            choice = self.get_choice(len(options))
+            
+            if choice == 0:
+                break
+            elif choice == 1:
+                self._view_overdue_records()
+            elif choice == 2:
+                self._view_overdue_service_statistics()
+            elif choice == 3:
+                self._execute_overdue_processing()
+            elif choice == 4:
+                self._view_overdue_config()
+    
+    def _view_overdue_records(self):
+        """查看逾期记录"""
+        self.clear_screen()
+        self.print_header("逾期记录")
+        
+        records = self.overdue_service.get_active_overdue_records()
+        
+        if not records:
+            print("暂无逾期记录")
+        else:
+            level_map = {
+                'level_1': '轻度(1-3天)',
+                'level_2': '中度(4-7天)',
+                'level_3': '重度(8-14天)',
+                'level_4': '严重(15天以上)'
+            }
+            
+            print(f"{'逾期等级':<12} {'逾期天数':<10} {'总费用':<12} {'已收':<10} {'剩余':<10} {'提醒次数'}")
+            print("-" * 75)
+            
+            for record in records:
+                user = self.user_service.get_user(record.user_id)
+                umbrella = self.umbrella_service.get_umbrella(record.umbrella_id)
+                
+                level = level_map.get(record.overdue_level.value, record.overdue_level.value)
+                days = round(record.get_overdue_days(), 1)
+                total_fee = record.total_overdue_fee
+                collected = record.collected_fee
+                remaining = record.get_remaining_fee()
+                
+                print(f"{level:<12} {days:<10} ¥{total_fee:<10.2f} ¥{collected:<8.2f} ¥{remaining:<8.2f} {record.reminder_count}")
+        
+        self.pause()
+    
+    def _view_overdue_service_statistics(self):
+        """查看逾期统计（来自OverdueService）"""
+        self.clear_screen()
+        self.print_header("逾期统计详情")
+        
+        stats = self.overdue_service.get_overdue_statistics()
+        
+        print("逾期概览：")
+        print(f"  逾期记录总数: {stats['total_records']} 笔")
+        print(f"  未解决逾期: {stats['active_records']} 笔")
+        print(f"  已解决逾期: {stats['resolved_records']} 笔")
+        print()
+        print("逾期等级分布：")
+        for level, count in stats['level_distribution'].items():
+            level_name = {
+                'level_1': '轻度(1-3天)',
+                'level_2': '中度(4-7天)',
+                'level_3': '重度(8-14天)',
+                'level_4': '严重(15天以上)'
+            }.get(level, level)
+            print(f"  {level_name}: {count} 笔")
+        print()
+        print("费用统计：")
+        print(f"  逾期费用总计: ¥{stats['total_fee']:.2f}")
+        print(f"  已收取: ¥{stats['collected_fee']:.2f}")
+        print(f"  未收取: ¥{stats['uncollected_fee']:.2f}")
+        print()
+        print("未解决逾期费用：")
+        print(f"  逾期费用总计: ¥{stats['active_total_fee']:.2f}")
+        print(f"  已收取: ¥{stats['active_collected_fee']:.2f}")
+        print(f"  未收取: ¥{stats['active_uncollected_fee']:.2f}")
+        print()
+        print(f"受影响用户数: {stats['affected_users']} 人")
+        
+        self.pause()
+    
+    def _execute_overdue_processing(self):
+        """执行逾期处理"""
+        self.clear_screen()
+        self.print_header("执行逾期处理")
+        
+        print("正在处理所有逾期借用记录...")
+        print()
+        
+        stats = self.rental_service.process_overdue()
+        
+        print("处理结果：")
+        print(f"  检查借用记录: {stats['total_checked']} 笔")
+        print(f"  新逾期记录: {stats['new_overdue']} 笔")
+        print(f"  更新逾期记录: {stats['updated_overdue']} 笔")
+        print(f"  自动扣费: {stats['auto_deducted']} 笔")
+        print(f"  发送提醒: {stats['reminders_sent']} 次")
+        print(f"  冻结用户: {stats['users_suspended']} 人")
+        print(f"  加入黑名单: {stats['users_blacklisted']} 人")
+        
+        self.pause()
+    
+    def _view_overdue_config(self):
+        """查看逾期配置"""
+        self.clear_screen()
+        self.print_header("逾期配置")
+        
+        config = self.overdue_service.get_overdue_statistics()['config']
+        
+        print("逾期费用配置：")
+        print(f"  逾期阈值: {config['overdue_threshold_hours']} 小时")
+        print(f"  基础违约金: ¥{config['base_penalty']:.2f}")
+        print(f"  每日逾期费率: ¥{config['daily_rate']:.2f}")
+        print(f"  逾期费用上限: ¥{config['max_fee']:.2f}")
+        print()
+        print("逾期分级策略：")
+        print("  Level 1 (1-3天): 发送提醒")
+        print("  Level 2 (4-7天): 发送提醒 + 自动扣费")
+        print("  Level 3 (8-14天): 发送提醒 + 自动扣费 + 冻结账户")
+        print("  Level 4 (15天以上): 发送提醒 + 自动扣费 + 冻结账户 + 加入黑名单")
+        print()
+        print("提醒间隔: 24小时")
         
         self.pause()
